@@ -60,6 +60,19 @@ class ExtensionTests(unittest.TestCase):
             (1, 1),
         )
 
+    def test_placeholder_dimensions_supports_fractional_and_new_grok_ratios(self):
+        def dims(ratio):
+            return extension._placeholder_dimensions(
+                requested_aspect_ratio=ratio,
+                requested_resolution="1.5k",
+                requested_width=None,
+                requested_height=None,
+            )
+
+        self.assertEqual(dims("19.5:9"), (1536, 709))
+        self.assertEqual(dims("21:9"), (1536, 658))
+        self.assertEqual(dims("5:2"), (1536, 614))
+
     def test_grok_model_dropdown_options_falls_back_to_bundled_defaults_on_error(self):
         with mock.patch.object(extension, "list_grok_models_sync", side_effect=RuntimeError("boom")):
             options = extension._grok_model_dropdown_options()
@@ -85,16 +98,17 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(
             options,
             [
-                "grok-imagine-image",
                 "grok-imagine-image-2.0",
-                "grok-imagine-image-pro",
-                "grok-imagine-image-quality",
-                "grok-latest",
-                "grok-4",
-                "grok-4-fast-non-reasoning",
-                "grok-3-mini",
-                "grok-code-fast-1",
+                "grok-imagine-image",
+                "grok-4.7",
+                "grok-4.6",
+                "grok-4.5",
+                "grok-4.3",
+                "grok-4.20-0309-reasoning",
+                "grok-4.20-0309-non-reasoning",
+                "grok-4.20-multi-agent-0309",
                 "grok-imagine-image-ultra",
+                "grok-4",
                 "grok-5-experimental",
             ]
         )

@@ -18,10 +18,16 @@ from .genai_client import (
 from .grok_client import (
     DEFAULT_MODEL as GROK_DEFAULT_MODEL,
     DEFAULT_MODELS as GROK_DEFAULT_MODELS,
+    IMAGE_TRANSPORTS as GROK_IMAGE_TRANSPORTS,
     generate_content as generate_grok_content,
     list_models_sync as list_grok_models_sync,
 )
-from .grok_core import BetterGrokConfigError, build_request as build_grok_request
+from .grok_core import (
+    SUPPORTED_ASPECT_RATIOS as GROK_ASPECT_RATIOS,
+    SUPPORTED_IMAGE_RESOLUTIONS as GROK_IMAGE_RESOLUTIONS,
+    BetterGrokConfigError,
+    build_request as build_grok_request,
+)
 from .grok_oauth import resolve_grok_credential
 from .grok_oauth_routes import register_oauth_routes
 from .openrouter_client import (
@@ -133,9 +139,9 @@ def _placeholder_dimensions(
     if requested_aspect_ratio and ":" in requested_aspect_ratio:
         try:
             width_ratio_str, height_ratio_str = requested_aspect_ratio.split(":", 1)
-            width_ratio = int(width_ratio_str)
-            height_ratio = int(height_ratio_str)
-        except Exception:
+            width_ratio = float(width_ratio_str)
+            height_ratio = float(height_ratio_str)
+        except ValueError:
             width_ratio = 0
             height_ratio = 0
 
@@ -522,7 +528,10 @@ if IO is not None:
                 node_id="BetterGrok",
                 display_name="Better Grok",
                 category="api node/image/BetterGrok",
-                description="Generate images or text with xAI Grok using xAI's image generation and chat completion APIs.",
+                description=(
+                    "Generate or edit images, or generate text, with xAI Grok. Image edits use xAI's native "
+                    "/images/edits API; deferred mode and Files API caching keep large parallel batches cheap."
+                ),
                 not_idempotent=True,
                 inputs=[
                     IO.String.Input(
@@ -566,33 +575,32 @@ if IO is not None:
                     IO.Image.Input(
                         "prompt_images",
                         optional=True,
-                        tooltip="Optional reference/edit images. IMAGE modes send them to xAI's edits API; TEXT mode sends them as chat image inputs.",
+                        tooltip=(
+                            "Optional images to edit or use as references. IMAGE modes send them to xAI's native "
+                            "edits API (refer to them as <IMAGE_0>, <IMAGE_1>, ... in the prompt); TEXT mode sends "
+                            "them as chat image inputs."
+                        ),
+                    ),
+                    IO.String.Input(
+                        "image_urls",
+                        multiline=True,
+                        default="",
+                        optional=True,
+                        tooltip=(
+                            "Optional public image URLs (or data:image/ URIs) to edit, one per line. They are "
+                            "numbered after any prompt_images. Up to 5 input images in total."
+                        ),
                     ),
                     IO.Combo.Input(
                         "aspect_ratio",
-                        options=[
-                            "auto",
-                            "1:1",
-                            "16:9",
-                            "9:16",
-                            "4:3",
-                            "3:4",
-                            "3:2",
-                            "2:3",
-                            "2:1",
-                            "1:2",
-                            "19.5:9",
-                            "9:19.5",
-                            "20:9",
-                            "9:20",
-                        ],
+                        options=list(GROK_ASPECT_RATIOS),
                         default="auto",
                         tooltip="If 'auto', xAI chooses. Otherwise requests a specific aspect ratio supported by Grok image generation.",
                         optional=True,
                     ),
                     IO.Combo.Input(
                         "resolution",
-                        options=["auto", "1k", "2k"],
+                        options=list(GROK_IMAGE_RESOLUTIONS),
                         default="auto",
                         tooltip="Requested output resolution (best-effort). Logs a warning if the returned image size doesn't match.",
                         optional=True,
@@ -611,6 +619,26 @@ if IO is not None:
                         default=False,
                         optional=True,
                         tooltip="Cache model outputs under .cache and reuse them for identical Grok requests.",
+                    ),
+                    IO.Boolean.Input(
+                        "deferred",
+                        default=True,
+                        optional=True,
+                        tooltip=(
+                            "IMAGE modes: submit with xAI deferred mode and poll for the result instead of holding "
+                            "a connection open. Lets large batches run in parallel without tying up threads."
+                        ),
+                    ),
+                    IO.Combo.Input(
+                        "image_transport",
+                        options=list(GROK_IMAGE_TRANSPORTS),
+                        default="files_api",
+                        optional=True,
+                        tooltip=(
+                            "IMAGE modes: 'files_api' uploads each prompt image to the xAI Files API once and reuses "
+                            "its file id for identical images later (falls back to inline if unavailable). "
+                            "'inline' sends base64 every time."
+                        ),
                     ),
                 ],
                 outputs=[
@@ -633,6 +661,9 @@ if IO is not None:
             resolution: str = "auto",
             n: int = 1,
             cache_outputs: bool = False,
+            image_urls: str = "",
+            deferred: bool = True,
+            image_transport: str = "files_api",
         ) -> Any:
             try:
                 prompt_image_bytes = _comfy_image_to_png_bytes(prompt_images)
@@ -642,6 +673,7 @@ if IO is not None:
                     response_modalities=response_modalities,
                     reasoning_effort=reasoning_effort,
                     input_images=prompt_image_bytes,
+                    input_image_urls=image_urls,
                     aspect_ratio=aspect_ratio,
                     resolution=resolution,
                     n=n,
@@ -662,6 +694,8 @@ if IO is not None:
                 generate_fn=lambda: generate_grok_content(
                     api_key=resolved_credential,
                     request=request,
+                    deferred=deferred,
+                    image_transport=image_transport,
                 ),
             )
             image_tensor = _bytes_list_to_comfy_image(

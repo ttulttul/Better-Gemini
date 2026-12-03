@@ -11,10 +11,19 @@ class BetterGrokError(RuntimeError):
     pass
 
 
+class GrokHTTPError(BetterGrokError):
+    """An xAI API request failed with a non-retryable HTTP status."""
+
+    def __init__(self, message: str, *, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class BetterGrokConfigError(ValueError):
     pass
 
 
+# Mirrors the `aspect_ratio` enum of xAI's /v1/images/generations and /v1/images/edits.
 SUPPORTED_ASPECT_RATIOS: tuple[str, ...] = (
     "auto",
     "1:1",
@@ -30,13 +39,18 @@ SUPPORTED_ASPECT_RATIOS: tuple[str, ...] = (
     "9:19.5",
     "20:9",
     "9:20",
+    "21:9",
+    "5:2",
 )
 
 SUPPORTED_IMAGE_RESOLUTIONS: tuple[str, ...] = (
     "auto",
     "1k",
+    "1.5k",
     "2k",
 )
+
+SUPPORTED_IMAGE_URL_SCHEMES: tuple[str, ...] = ("http://", "https://", "data:image/")
 
 MAX_EDIT_IMAGES = 5
 MAX_IMAGES_PER_REQUEST = 10
@@ -54,6 +68,31 @@ class BetterGrokRequest:
     resolution: str | None = None
     n: int = 1
     input_images: tuple[bytes, ...] = ()
+    input_image_urls: tuple[str, ...] = ()
+
+    @property
+    def input_image_count(self) -> int:
+        return len(self.input_images) + len(self.input_image_urls)
+
+
+def parse_image_urls(image_urls: str | Iterable[str] | None) -> tuple[str, ...]:
+    """Parse newline-separated (or iterable) image URLs, ignoring blanks and `#` comments."""
+    if image_urls is None:
+        return ()
+    raw_lines = image_urls.splitlines() if isinstance(image_urls, str) else list(image_urls)
+    urls: list[str] = []
+    for raw in raw_lines:
+        if not isinstance(raw, str):
+            raise BetterGrokConfigError(f"Image URLs must be strings; got {type(raw)!r}.")
+        url = raw.strip()
+        if not url or url.startswith("#"):
+            continue
+        if not url.lower().startswith(SUPPORTED_IMAGE_URL_SCHEMES):
+            raise BetterGrokConfigError(
+                f"Unsupported image URL {url[:80]!r}; expected an http(s) URL or a data:image/ URI."
+            )
+        urls.append(url)
+    return tuple(dict.fromkeys(urls))
 
 
 def build_request(
@@ -66,6 +105,7 @@ def build_request(
     resolution: str = "auto",
     n: int = 1,
     input_images: Iterable[bytes] | None = None,
+    input_image_urls: str | Iterable[str] | None = None,
 ) -> BetterGrokRequest:
     if not prompt or not isinstance(prompt, str):
         raise BetterGrokConfigError("`prompt` must be a non-empty string.")
@@ -115,9 +155,11 @@ def build_request(
                 raise BetterGrokConfigError(f"`input_images[{idx}]` is empty.")
             resolved_input_images.append(image)
 
-    if len(resolved_input_images) > MAX_EDIT_IMAGES:
+    resolved_input_image_urls = parse_image_urls(input_image_urls)
+    total_inputs = len(resolved_input_images) + len(resolved_input_image_urls)
+    if total_inputs > MAX_EDIT_IMAGES:
         raise BetterGrokConfigError(
-            f"xAI image edits support up to {MAX_EDIT_IMAGES} input images; got {len(resolved_input_images)}."
+            f"xAI image edits support up to {MAX_EDIT_IMAGES} input images; got {total_inputs}."
         )
 
     image_requested = "IMAGE" in modalities
@@ -130,4 +172,5 @@ def build_request(
         resolution=resolved_resolution if image_requested and resolved_resolution != "auto" else None,
         n=n if image_requested else 1,
         input_images=tuple(resolved_input_images),
+        input_image_urls=resolved_input_image_urls,
     )
