@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from .core import (
@@ -18,6 +19,7 @@ from .genai_client import (
 from .grok_client import (
     DEFAULT_MODEL as GROK_DEFAULT_MODEL,
     DEFAULT_MODELS as GROK_DEFAULT_MODELS,
+    OAUTH_CREDENTIAL_SCOPE as GROK_OAUTH_CREDENTIAL_SCOPE,
     IMAGE_TRANSPORTS as GROK_IMAGE_TRANSPORTS,
     generate_content as generate_grok_content,
     list_models_sync as list_grok_models_sync,
@@ -68,6 +70,15 @@ def _model_dropdown_options() -> list[str]:
         return list(GEMINI_DEFAULT_MODELS)
 
     return list(dict.fromkeys([*GEMINI_DEFAULT_MODELS, *models]))
+
+
+def _grok_credential_scope(credential: str | None, *, api_key: str) -> str | None:
+    """Group rotating xAI OAuth access tokens under one scope; API keys use their own hash."""
+    if not credential:
+        return None
+    if credential == api_key.strip() or credential == os.environ.get("XAI_API_KEY"):
+        return None
+    return GROK_OAUTH_CREDENTIAL_SCOPE
 
 
 def _grok_model_dropdown_options() -> list[str]:
@@ -581,16 +592,6 @@ if IO is not None:
                             "them as chat image inputs."
                         ),
                     ),
-                    IO.String.Input(
-                        "image_urls",
-                        multiline=True,
-                        default="",
-                        optional=True,
-                        tooltip=(
-                            "Optional public image URLs (or data:image/ URIs) to edit, one per line. They are "
-                            "numbered after any prompt_images. Up to 5 input images in total."
-                        ),
-                    ),
                     IO.Combo.Input(
                         "aspect_ratio",
                         options=list(GROK_ASPECT_RATIOS),
@@ -638,6 +639,17 @@ if IO is not None:
                             "IMAGE modes: 'files_api' uploads each prompt image to the xAI Files API once and reuses "
                             "its file id for identical images later (falls back to inline if unavailable). "
                             "'inline' sends base64 every time."
+                        ),
+                    ),
+                    # New inputs go last: saved workflows restore widget values by position.
+                    IO.String.Input(
+                        "image_urls",
+                        multiline=True,
+                        default="",
+                        optional=True,
+                        tooltip=(
+                            "Optional public image URLs (or data:image/ URIs) to edit, one per line. They are "
+                            "numbered after any prompt_images. Up to 5 input images in total."
                         ),
                     ),
                 ],
@@ -696,6 +708,7 @@ if IO is not None:
                     request=request,
                     deferred=deferred,
                     image_transport=image_transport,
+                    credential_scope=_grok_credential_scope(resolved_credential, api_key=api_key),
                 ),
             )
             image_tensor = _bytes_list_to_comfy_image(

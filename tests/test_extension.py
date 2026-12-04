@@ -73,6 +73,13 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(dims("21:9"), (1536, 658))
         self.assertEqual(dims("5:2"), (1536, 614))
 
+    def test_grok_credential_scope_groups_oauth_tokens(self):
+        with mock.patch.dict("os.environ", {"XAI_API_KEY": "env-key"}):
+            self.assertIsNone(extension._grok_credential_scope("typed-key", api_key=" typed-key "))
+            self.assertIsNone(extension._grok_credential_scope("env-key", api_key=""))
+            self.assertEqual(extension._grok_credential_scope("oauth-token", api_key=""), "xai-oauth")
+            self.assertIsNone(extension._grok_credential_scope(None, api_key=""))
+
     def test_grok_model_dropdown_options_falls_back_to_bundled_defaults_on_error(self):
         with mock.patch.object(extension, "list_grok_models_sync", side_effect=RuntimeError("boom")):
             options = extension._grok_model_dropdown_options()

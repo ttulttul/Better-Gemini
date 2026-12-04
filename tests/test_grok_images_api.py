@@ -313,6 +313,8 @@ class GrokResponseImageTests(unittest.TestCase):
 
 class GrokDeferredGenerationTests(unittest.TestCase):
     def setUp(self):
+        grok_client.deferred_support.clear()
+        self.addCleanup(grok_client.deferred_support.clear)
         patcher_initial = mock.patch.object(grok_client, "DEFERRED_POLL_INITIAL_S", 0.0)
         patcher_max = mock.patch.object(grok_client, "DEFERRED_POLL_MAX_S", 0.0)
         patcher_initial.start()
@@ -432,6 +434,145 @@ class GrokDeferredGenerationTests(unittest.TestCase):
                     await task
 
         asyncio.run(run())
+
+
+def _not_found():
+    return GrokHTTPError("xAI API request failed (404)", status_code=404)
+
+
+class GrokDeferredFallbackTests(unittest.TestCase):
+    """Deferred results that 404 (seen with xAI OAuth bearers) fall back to sync requests."""
+
+    def setUp(self):
+        grok_client.deferred_support.clear()
+        self.addCleanup(grok_client.deferred_support.clear)
+        for name, value in (
+            ("DEFERRED_POLL_INITIAL_S", 0.0),
+            ("DEFERRED_POLL_MAX_S", 0.001),
+            ("DEFERRED_NOT_FOUND_GRACE_S", 0.02),
+        ):
+            patcher = mock.patch.object(grok_client, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _fake_api(calls, *, poll_404=True):
+        def fake_request_json(**kwargs):
+            calls.append(kwargs)
+            if kwargs["method"] == "POST":
+                if kwargs["payload"].get("deferred"):
+                    return {"request_id": f"req_{len(calls)}"}
+                return {"data": [{"b64_json": _b64(b"sync")}]}
+            if poll_404:
+                raise _not_found()
+            return {"status": "done", "data": [{"b64_json": _b64(b"deferred")}]}
+
+        return fake_request_json
+
+    def test_persistent_404_resubmits_synchronously_and_disables_deferred(self):
+        calls: list[dict] = []
+        request = BetterGrokRequest(model="m", prompt="p")
+        with mock.patch.object(grok_client, "_request_json", side_effect=self._fake_api(calls)):
+            text, images = asyncio.run(generate_images_async(api_key="k", request=request))
+            self.assertEqual(images, [b"sync"])
+            self.assertIn("regenerated synchronously", text)
+            posts = [c for c in calls if c["method"] == "POST"]
+            self.assertEqual([bool(c["payload"].get("deferred")) for c in posts], [True, False])
+            self.assertEqual(posts[1]["payload"]["response_format"], "b64_json")
+
+            # Same credential: straight to synchronous, no deferred submit.
+            calls.clear()
+            _, images = asyncio.run(generate_images_async(api_key="k", request=request))
+        self.assertEqual(images, [b"sync"])
+        self.assertEqual([c["method"] for c in calls], ["POST"])
+        self.assertNotIn("deferred", calls[0]["payload"])
+
+    def test_brief_404_then_result_is_tolerated(self):
+        polls = {"n": 0}
+
+        def fake_request_json(**kwargs):
+            if kwargs["method"] == "POST":
+                return {"request_id": "req_1"}
+            polls["n"] += 1
+            if polls["n"] == 1:
+                raise _not_found()
+            return {"status": "done", "data": [{"b64_json": _b64(b"deferred")}]}
+
+        with mock.patch.object(grok_client, "DEFERRED_NOT_FOUND_GRACE_S", 60.0), mock.patch.object(
+            grok_client, "_request_json", side_effect=fake_request_json
+        ):
+            _, images = asyncio.run(generate_images_async(api_key="k", request=BetterGrokRequest(model="m", prompt="p")))
+        self.assertEqual(images, [b"deferred"])
+        self.assertEqual(grok_client.deferred_support.state(grok_client._credential_scope("k")), "supported")
+
+    def test_404_after_reachable_poll_is_a_real_error(self):
+        responses = iter([{"request_id": "r"}, {"status": "pending"}])
+
+        def fake_request_json(**kwargs):
+            try:
+                return next(responses)
+            except StopIteration:
+                raise _not_found()
+
+        with mock.patch.object(grok_client, "_request_json", side_effect=fake_request_json):
+            with self.assertRaises(GrokHTTPError):
+                asyncio.run(generate_images_async(api_key="k", request=BetterGrokRequest(model="m", prompt="p")))
+
+    def test_parallel_batch_only_probes_once_when_deferred_is_unreachable(self):
+        calls: list[dict] = []
+        request = BetterGrokRequest(model="m", prompt="p")
+
+        async def run_batch():
+            return await asyncio.gather(
+                *(
+                    generate_images_async(api_key=f"token-{i}", request=request, credential_scope="xai-oauth")
+                    for i in range(6)
+                )
+            )
+
+        with mock.patch.object(grok_client, "_request_json", side_effect=self._fake_api(calls)):
+            results = asyncio.run(run_batch())
+        self.assertEqual([images for _, images in results], [[b"sync"]] * 6)
+        deferred_posts = [c for c in calls if c["method"] == "POST" and c["payload"].get("deferred")]
+        sync_posts = [c for c in calls if c["method"] == "POST" and not c["payload"].get("deferred")]
+        self.assertEqual(len(deferred_posts), 1)
+        self.assertEqual(len(sync_posts), 6)
+
+    def test_parallel_batch_runs_deferred_once_probe_succeeds(self):
+        calls: list[dict] = []
+        request = BetterGrokRequest(model="m", prompt="p")
+
+        async def run_batch():
+            return await asyncio.gather(*(generate_images_async(api_key="k", request=request) for _ in range(4)))
+
+        with mock.patch.object(grok_client, "_request_json", side_effect=self._fake_api(calls, poll_404=False)):
+            results = asyncio.run(run_batch())
+        self.assertEqual([images for _, images in results], [[b"deferred"]] * 4)
+        posts = [c for c in calls if c["method"] == "POST"]
+        self.assertEqual(len(posts), 4)
+        self.assertTrue(all(c["payload"].get("deferred") for c in posts))
+
+    def test_failed_probe_releases_waiters_to_probe_again(self):
+        attempts = {"n": 0}
+
+        def fake_request_json(**kwargs):
+            if kwargs["method"] == "POST":
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise BetterGrokError("transient")
+                return {"request_id": "r"}
+            return {"status": "done", "data": [{"b64_json": _b64(b"ok")}]}
+
+        async def run_batch():
+            return await asyncio.gather(
+                *(generate_images_async(api_key="k", request=BetterGrokRequest(model="m", prompt="p")) for _ in range(3)),
+                return_exceptions=True,
+            )
+
+        with mock.patch.object(grok_client, "_request_json", side_effect=fake_request_json):
+            results = asyncio.run(run_batch())
+        self.assertEqual(sum(isinstance(r, BetterGrokError) for r in results), 1)
+        self.assertEqual(sum(isinstance(r, tuple) and r[1] == [b"ok"] for r in results), 2)
 
 
 if __name__ == "__main__":

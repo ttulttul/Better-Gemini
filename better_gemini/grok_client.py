@@ -50,6 +50,10 @@ DEFERRED_POLL_INITIAL_S = 1.0
 DEFERRED_POLL_MAX_S = 5.0
 DEFERRED_POLL_BACKOFF = 1.5
 DEFAULT_DEFERRED_TIMEOUT_S = 15 * 60
+# How long a freshly submitted deferred request may keep returning 404 before we
+# conclude its result endpoint is unreachable for this credential.
+DEFERRED_NOT_FOUND_GRACE_S = 30.0
+OAUTH_CREDENTIAL_SCOPE = "xai-oauth"
 DOWNLOAD_TIMEOUT_S = 120.0
 
 
@@ -823,6 +827,73 @@ def _resolve_image_refs_sync(
     return refs
 
 
+class DeferredResultUnavailable(BetterGrokError):
+    """xAI accepted a deferred request but its result endpoint keeps returning 404."""
+
+
+def _credential_scope(api_key: str) -> str:
+    return "key:" + hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+class _DeferredSupportRegistry:
+    """Remembers, per credential scope, whether deferred results can be retrieved.
+
+    xAI accepted deferred submissions from OAuth bearers but returned 404 from
+    ``GET /v1/images/{request_id}`` (Dec 2026). To avoid submitting a whole batch of
+    deferred jobs that can never be collected (and then paying again for synchronous
+    fallbacks), the first deferred request per scope acts as a probe while the others
+    wait for its verdict.
+    """
+
+    SUPPORTED = "supported"
+    UNSUPPORTED = "unsupported"
+
+    def __init__(self) -> None:
+        self._state: dict[str, str] = {}
+        self._probes: dict[tuple[int, str], asyncio.Future[None]] = {}
+
+    def state(self, scope: str) -> str | None:
+        return self._state.get(scope)
+
+    async def acquire_probe(self, scope: str) -> bool:
+        """Return True if the caller must probe; False once the scope's state is known."""
+        loop = asyncio.get_running_loop()
+        key = (id(loop), scope)
+        while True:
+            if scope in self._state:
+                return False
+            probe = self._probes.get(key)
+            if probe is None:
+                self._probes[key] = loop.create_future()
+                logger.info("Probing xAI deferred image support for this credential before sending the rest of the batch.")
+                return True
+            # shield: a cancelled waiter must not cancel the shared probe future.
+            await asyncio.shield(probe)
+
+    def resolve(self, scope: str, state: str | None) -> None:
+        """Record ``state`` (if known) and wake requests waiting on this scope's probe."""
+        if state is not None:
+            if self._state.get(scope) != state:
+                logger.info("xAI deferred image results are %s for this credential.", state)
+            self._state[scope] = state
+        for key in [key for key in self._probes if key[1] == scope]:
+            probe = self._probes.pop(key)
+            if not probe.done():
+                probe.get_loop().call_soon_threadsafe(_resolve_future, probe)
+
+    def clear(self) -> None:
+        self._state.clear()
+        self._probes.clear()
+
+
+def _resolve_future(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
+deferred_support = _DeferredSupportRegistry()
+
+
 def _deferred_request_id(response: Any) -> str | None:
     if not isinstance(response, dict):
         return None
@@ -858,25 +929,50 @@ async def _await_deferred_result(
     timeout_s: float,
     poll_initial_s: float | None = None,
     poll_max_s: float | None = None,
+    not_found_grace_s: float | None = None,
+    on_reachable: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Poll ``GET /v1/images/{request_id}`` until done/failed, sleeping on the event loop.
 
-    No worker thread is held while waiting; each poll is a short request.
+    No worker thread is held while waiting; each poll is a short request. A 404 is
+    tolerated for ``not_found_grace_s`` after submission (the job may not be visible
+    yet); after that :class:`DeferredResultUnavailable` is raised. ``on_reachable`` is
+    called once, on the first poll that does not 404.
     """
     poll_initial_s = DEFERRED_POLL_INITIAL_S if poll_initial_s is None else poll_initial_s
     poll_max_s = DEFERRED_POLL_MAX_S if poll_max_s is None else poll_max_s
+    not_found_grace_s = DEFERRED_NOT_FOUND_GRACE_S if not_found_grace_s is None else not_found_grace_s
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
+    started_at = loop.time()
+    deadline = started_at + timeout_s
     interval = poll_initial_s
     polls = 0
+    reachable = False
     while True:
         await asyncio.sleep(interval)
         polls += 1
-        response = await _to_thread_cancellable(
-            _poll_deferred_once_sync,
-            api_key=api_key,
-            request_id=request_id,
-        )
+        try:
+            response = await _to_thread_cancellable(
+                _poll_deferred_once_sync,
+                api_key=api_key,
+                request_id=request_id,
+            )
+        except GrokHTTPError as e:
+            if e.status_code != 404 or reachable:
+                raise
+            elapsed = loop.time() - started_at
+            if elapsed >= not_found_grace_s:
+                raise DeferredResultUnavailable(
+                    f"xAI accepted deferred image request {request_id} but GET /v1/images/{request_id} "
+                    f"kept returning 404 for {elapsed:.0f}s."
+                ) from e
+            logger.debug("Deferred xAI image request %s not visible yet (404, %.1fs).", request_id, elapsed)
+            interval = min(poll_max_s, max(interval, poll_initial_s) * DEFERRED_POLL_BACKOFF)
+            continue
+        if not reachable:
+            reachable = True
+            if on_reachable is not None:
+                on_reachable()
         status = str(response.get("status") or "pending").strip().lower()
         if status == "done" or (status not in {"pending", "failed"} and response.get("data")):
             logger.info("Deferred xAI image request %s finished after %d poll(s).", request_id, polls)
@@ -899,30 +995,16 @@ async def _await_deferred_result(
         interval = min(poll_max_s, interval * DEFERRED_POLL_BACKOFF, max(0.0, deadline - loop.time()))
 
 
-async def generate_images_async(
+async def _submit_and_collect(
     *,
-    api_key: str | None,
+    api_key: str,
     request: BetterGrokRequest,
-    deferred: bool = True,
-    image_transport: str = "files_api",
-    deferred_timeout_s: float | None = None,
-) -> tuple[str, list[bytes]]:
-    """Generate or edit images, optionally via the Files API and deferred mode.
-
-    In deferred mode the POST returns a ``request_id`` immediately; results are polled
-    with short GETs and ``asyncio.sleep`` so many requests can run in parallel without
-    tying up threads or the per-model in-flight limit.
-    """
-    resolved_api_key = api_key or _first_env("XAI_API_KEY")
-    if not resolved_api_key:
-        raise BetterGrokError("No API key provided. Set `XAI_API_KEY` or pass `api_key`.")
-
-    image_refs = await _to_thread_cancellable(
-        _resolve_image_refs_sync,
-        api_key=resolved_api_key,
-        request=request,
-        image_transport=image_transport,
-    )
+    image_refs: list[dict[str, Any]],
+    deferred: bool,
+    image_transport: str,
+    deferred_timeout_s: float | None,
+    on_reachable: Callable[[], None] | None = None,
+) -> tuple[dict[str, Any] | Any, str]:
     path, payload, mode = _build_image_request(request, image_refs=image_refs, deferred=deferred)
     logger.info(
         "Calling xAI image API with model=%s mode=%s n=%d input_images=%d deferred=%s transport=%s",
@@ -937,23 +1019,109 @@ async def generate_images_async(
         _request_json,
         method="POST",
         path=path,
-        api_key=resolved_api_key,
+        api_key=api_key,
         payload=payload,
     )
-
     if deferred and not (isinstance(response, dict) and isinstance(response.get("data"), list)):
         request_id = _deferred_request_id(response)
         if request_id is None:
             raise BetterGrokError(f"xAI deferred image request returned no request_id: {response!r}")
         logger.info("Submitted deferred xAI image request %s.", request_id)
         response = await _await_deferred_result(
-            api_key=resolved_api_key,
+            api_key=api_key,
             request_id=request_id,
             timeout_s=deferred_timeout_s if deferred_timeout_s is not None else _deferred_timeout_seconds(),
+            on_reachable=on_reachable,
         )
+    elif deferred and on_reachable is not None:
+        on_reachable()
+    return response, mode
+
+
+async def generate_images_async(
+    *,
+    api_key: str | None,
+    request: BetterGrokRequest,
+    deferred: bool = True,
+    image_transport: str = "files_api",
+    deferred_timeout_s: float | None = None,
+    credential_scope: str | None = None,
+) -> tuple[str, list[bytes]]:
+    """Generate or edit images, optionally via the Files API and deferred mode.
+
+    In deferred mode the POST returns a ``request_id`` immediately; results are polled
+    with short GETs and ``asyncio.sleep`` so many requests can run in parallel without
+    tying up threads or the per-model in-flight limit.
+
+    If deferred results turn out to be unreachable for this credential, the request is
+    resubmitted synchronously (it may be billed twice) and the credential is switched to
+    synchronous mode for the rest of the process. ``credential_scope`` groups credentials
+    that share that behaviour (e.g. rotating OAuth tokens); it defaults to the key hash.
+    """
+    resolved_api_key = api_key or _first_env("XAI_API_KEY")
+    if not resolved_api_key:
+        raise BetterGrokError("No API key provided. Set `XAI_API_KEY` or pass `api_key`.")
+    scope = credential_scope or _credential_scope(resolved_api_key)
+
+    image_refs = await _to_thread_cancellable(
+        _resolve_image_refs_sync,
+        api_key=resolved_api_key,
+        request=request,
+        image_transport=image_transport,
+    )
+
+    is_probe = False
+    if deferred:
+        if deferred_support.state(scope) is None:
+            is_probe = await deferred_support.acquire_probe(scope)
+        if deferred_support.state(scope) == _DeferredSupportRegistry.UNSUPPORTED:
+            logger.info("Deferred xAI image results are unavailable for this credential; using a synchronous request.")
+            deferred = False
+
+    notes: list[str] = []
+    try:
+        try:
+            response, mode = await _submit_and_collect(
+                api_key=resolved_api_key,
+                request=request,
+                image_refs=image_refs,
+                deferred=deferred,
+                image_transport=image_transport,
+                deferred_timeout_s=deferred_timeout_s,
+                on_reachable=(lambda: deferred_support.resolve(scope, _DeferredSupportRegistry.SUPPORTED))
+                if deferred
+                else None,
+            )
+        except DeferredResultUnavailable as e:
+            deferred_support.resolve(scope, _DeferredSupportRegistry.UNSUPPORTED)
+            logger.warning(
+                "%s Resubmitting synchronously (this image may be billed twice) and using synchronous "
+                "requests for this credential from now on.",
+                e,
+            )
+            notes.append(
+                "xAI deferred results were unreachable for this credential, so this image was regenerated "
+                "synchronously; later requests skip deferred mode."
+            )
+            response, mode = await _submit_and_collect(
+                api_key=resolved_api_key,
+                request=request,
+                image_refs=image_refs,
+                deferred=False,
+                image_transport=image_transport,
+                deferred_timeout_s=deferred_timeout_s,
+            )
+    finally:
+        if is_probe:
+            # Outcome already recorded on success/404; otherwise leave it unknown so the
+            # next request probes again, but never leave waiters blocked.
+            deferred_support.resolve(scope, None)
 
     images = await _to_thread_cancellable(_collect_response_images, response=response)
-    return _summarize_image_response(response, request=request, mode=mode, images=images)
+    text, images = _summarize_image_response(response, request=request, mode=mode, images=images)
+    if notes:
+        text = "\n\n".join([text, *notes]).strip()
+    return text, images
 
 
 async def generate_images(
@@ -962,6 +1130,7 @@ async def generate_images(
     request: BetterGrokRequest,
     deferred: bool = False,
     image_transport: str = "inline",
+    credential_scope: str | None = None,
 ) -> tuple[str, list[bytes]]:
     if deferred or image_transport != "inline":
         return await generate_images_async(
@@ -969,6 +1138,7 @@ async def generate_images(
             request=request,
             deferred=deferred,
             image_transport=image_transport,
+            credential_scope=credential_scope,
         )
     return await _run_sync_with_cancellation(
         generate_images_sync,
@@ -983,6 +1153,7 @@ async def generate_content(
     request: BetterGrokRequest,
     deferred: bool = False,
     image_transport: str = "inline",
+    credential_scope: str | None = None,
 ) -> tuple[str, list[bytes]]:
     """Generate Grok output. ``deferred``/``image_transport`` only affect IMAGE requests."""
     if "IMAGE" in request.response_modalities:
@@ -991,6 +1162,7 @@ async def generate_content(
             request=request,
             deferred=deferred,
             image_transport=image_transport,
+            credential_scope=credential_scope,
         )
     return await _run_sync_with_cancellation(
         generate_sync,

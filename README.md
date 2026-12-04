@@ -32,7 +32,7 @@ This repo provides three nodes:
 
 ### Better Grok
 
-- Inputs: prompt, model, authentication mode (`auto`, `oauth`, `api_key`), `response_modalities` (`IMAGE`, `IMAGE+TEXT`, `TEXT`), reasoning effort (`none`, `low`, `medium`, `high`), optional prompt images, optional `image_urls` (one per line), aspect ratio, resolution (`1k`, `1.5k`, `2k`), `n`, optional output caching, `deferred`, `image_transport` (`files_api`, `inline`)
+- Inputs: prompt, model, authentication mode (`auto`, `oauth`, `api_key`), `response_modalities` (`IMAGE`, `IMAGE+TEXT`, `TEXT`), reasoning effort (`none`, `low`, `medium`, `high`), optional prompt images, aspect ratio, resolution (`1k`, `1.5k`, `2k`), `n`, optional output caching, `deferred`, `image_transport` (`files_api`, `inline`), optional `image_urls` (one per line)
 - Outputs: `IMAGE`, `STRING`
 - Use it when you want Grok image generation, image editing, or a text-only Grok call from the same node
 
@@ -43,6 +43,8 @@ Attaching `prompt_images` and/or `image_urls` switches `IMAGE` mode to xAI's nat
 #### Deferred requests (default on)
 
 With `deferred` enabled, the node submits the image request with `"deferred": true`, gets a `request_id` back immediately, and polls `GET /v1/images/{request_id}` (1s, backing off to 5s) with `asyncio.sleep` between polls. No worker thread or per-model in-flight slot is held while xAI renders, so a large batch of queued Grok nodes runs in parallel instead of being throttled by long-lived connections. Deferred results come back as URLs, which the node downloads. Set `BETTER_GROK_DEFERRED_TIMEOUT_SECONDS` (default `900`) to change how long it waits.
+
+xAI does not return deferred results to every credential: with an xAI OAuth login (December 2026) jobs are accepted, but `GET /v1/images/{request_id}` returns 404. The first deferred request for each credential therefore acts as a probe, and the rest of the batch waits for it. If its result still returns 404 after 30 seconds, the node resubmits that one request synchronously (that image may be billed twice) and uses synchronous requests for that credential until ComfyUI restarts. OAuth tokens count as one credential across refreshes.
 
 #### Files API image caching (default on)
 
