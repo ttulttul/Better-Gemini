@@ -32,9 +32,36 @@ This repo provides three nodes:
 
 ### Better Grok
 
-- Inputs: prompt, model, authentication mode (`auto`, `oauth`, `api_key`), `response_modalities` (`IMAGE`, `IMAGE+TEXT`, `TEXT`), reasoning effort (`none`, `low`, `medium`, `high`), optional prompt images, aspect ratio, resolution, `n`, optional output caching
-- Outputs: `IMAGE`, `STRING`
+- Inputs: prompt, model, authentication mode (`auto`, `oauth`, `api_key`), `response_modalities` (`IMAGE`, `IMAGE+TEXT`, `TEXT`), reasoning effort (`none`, `low`, `medium`, `high`), optional prompt images, aspect ratio, resolution (`1k`, `1.5k`, `2k`), `n`, optional output caching, `deferred`, `image_transport` (`files_api`, `inline`), optional `image_urls` (one per line)
+- Outputs: `IMAGE`, `STRING`, `status` (`BOOLEAN`), all as lists with one entry per input list item
 - Use it when you want Grok image generation, image editing, or a text-only Grok call from the same node
+
+#### Batches and content moderation
+
+Better Grok receives list inputs (for example, prompts from a template list) as a whole and runs all items concurrently. When more than one item is processed and xAI rejects one with a content-moderation error, the batch keeps going:
+
+- A rejected **edit** outputs its input image unchanged.
+- A rejected **generation** (or a URL-only edit) outputs black image(s) at the requested size and count, so downstream nodes still get a valid `IMAGE`.
+- The `status` output is `False` for rejected items and `True` for the rest. Use it to drive switches downstream.
+- The ComfyUI frontend shows a warning toast with how many items were rejected.
+
+A single moderated request, or any other kind of error, still fails the node as before.
+
+#### Native image editing
+
+Attaching `prompt_images` and/or `image_urls` switches `IMAGE` mode to xAI's native `POST /v1/images/edits`. One input is sent as `image`; several are sent as `images` for multi-reference edits. Refer to them in the prompt as `<IMAGE_0>`, `<IMAGE_1>`, and so on: prompt images come first, then URLs. Up to 5 inputs in total.
+
+#### Deferred requests (default on; does not appear to work with OAuth logins)
+
+With `deferred` enabled, the node submits the image request with `"deferred": true`, gets a `request_id` back immediately, and polls `GET /v1/images/{request_id}` (1s, backing off to 5s) with `asyncio.sleep` between polls. No worker thread or per-model in-flight slot is held while xAI renders, so a large batch of queued Grok nodes runs in parallel instead of being throttled by long-lived connections. Deferred results come back as URLs, which the node downloads. Set `BETTER_GROK_DEFERRED_TIMEOUT_SECONDS` (default `900`) to change how long it waits.
+
+xAI does not return deferred results to every credential: with an xAI OAuth login (December 2026) jobs are accepted, but `GET /v1/images/{request_id}` returns 404. The first deferred request for each credential therefore acts as a probe, and the rest of the batch waits for it. If its result still returns 404 after 30 seconds, the node resubmits that one request synchronously (that image may be billed twice) and uses synchronous requests for that credential until ComfyUI restarts. OAuth tokens count as one credential across refreshes.
+
+#### Files API image caching (default on)
+
+With `image_transport = files_api`, each prompt image is hashed (SHA-256 of its PNG bytes) and uploaded once to the xAI Files API (`POST /v1/files`). The resulting `file_id` is stored in `.cache/grok_files.json`, and later requests with the same image send `{"file_id": ...}` instead of re-uploading it. Before reusing a cached id, the node checks it with `GET /v1/files/{file_id}`, at most once per credential every 10 minutes, so files deleted on the xAI side or owned by a different xAI account are uploaded again automatically. Parallel requests that share an image wait for a single upload. If the Files API is unavailable for your credential, the node logs a warning and sends that image inline.
+
+Uploaded files expire after 30 days by default. Set `BETTER_GROK_FILE_TTL_SECONDS` to change this (xAI accepts 3600 to 2592000), or to `0` to keep files until you delete them. Choose `image_transport = inline` to always send base64 data URIs instead.
 
 ## xAI OAuth Login
 
@@ -96,13 +123,13 @@ Keep the configured RPS below the personalized per-model limit shown in the xAI 
 Bundled fallback models:
 
 - Gemini: `gemini-3.1-flash-lite-image`, `gemini-3-flash-preview`, `gemini-3.1-flash-image-preview`, `gemini-3.1-flash-lite-preview`, `gemini-3-pro-image-preview`, `gemini-3.1-pro-preview`, `imagen-4.0-generate-001`, `imagen-4.0-ultra-generate-001`
-- Grok: `grok-imagine-image`, `grok-imagine-image-2.0`, `grok-imagine-image-pro`, `grok-imagine-image-quality`, `grok-latest`, `grok-4`, `grok-4-fast-non-reasoning`, `grok-3-mini`, `grok-code-fast-1`
+- Grok: `grok-imagine-image-2.0` (default), `grok-imagine-image`, `grok-4.7`, `grok-4.6`, `grok-4.5`, `grok-4.3`, `grok-4.20-0309-reasoning`, `grok-4.20-0309-non-reasoning`, `grok-4.20-multi-agent-0309`
 - OpenRouter: `openai/gpt-image-2`, `openai/gpt-image-1`, `openai/gpt-image-1-mini`, `google/gemini-3.1-flash-image`, `google/gemini-3-pro-image`, `bytedance-seed/seedream-4.5`, `black-forest-labs/flux.2-pro`
 
 Recommended text-only examples:
 
 - Gemini: `gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`, `gemini-3.1-pro-preview`
-- Grok: `grok-latest`, `grok-4`, `grok-4-fast-non-reasoning`, `grok-3-mini`, `grok-code-fast-1`
+- Grok: `grok-4.7`, `grok-4.3`, `grok-4.20-0309-non-reasoning`
 
 ## Example Workflow
 
@@ -114,9 +141,9 @@ Recommended text-only examples:
 - This extension uses ComfyUI's V3 extension loader via `comfy_entrypoint`.
 - Gemini requires `seed` to fit in an `int32`; larger ComfyUI seeds are deterministically folded via `seed % 2**31`.
 - When `response_modalities=TEXT`, Gemini requests omit image-specific config.
-- Grok image generation is wired against xAI's documented image endpoints and requests `response_format="b64_json"`, so the node can return image tensors directly instead of downloading temporary URLs.
+- Grok image generation is wired against xAI's documented image endpoints. Synchronous requests use `response_format="b64_json"`; deferred requests must use `response_format="url"`, so the node downloads those results after polling.
 - The Grok HTTP client sends an explicit application `User-Agent` because `api.x.ai` can reject the default `Python-urllib` signature with Cloudflare 1010.
-- Grok image edits use xAI's JSON-based `/v1/images/edits` API and send ComfyUI `IMAGE` inputs as PNG data URIs. Multiple prompt images are supported for edit and merge workflows.
+- Grok image edits use xAI's JSON-based `/v1/images/edits` API. ComfyUI `IMAGE` inputs are referenced by xAI Files API `file_id` (content-addressed and cached) or sent as PNG data URIs; public image URLs are passed through. Multiple inputs are supported for edit and merge workflows.
 - Grok inference calls share a process-wide, thread-safe per-model coordinator that spaces request starts, caps in-flight work, tracks recent attempts, and coordinates bounded 429 retries across parallel ComfyUI executions.
 - Better Grok's Login button uses xAI device authorization at `auth.x.ai`; the browser sees only the verification URL and user code, while access and refresh tokens stay in ComfyUI's protected server-side system-user storage.
 - The OAuth frontend initializes during ComfyUI's early `init` lifecycle (with an idempotent `setup` fallback), so an unrelated malformed node definition cannot prevent the Login button from being installed. Nodes 2.0 places it in the DOM title bar; the canvas renderer receives an equivalent ComfyUI button widget in the node body.

@@ -196,6 +196,7 @@ def max_dim_from_resolution(resolution: str | None) -> int | None:
     mapping = {
         "512": 512,
         "1K": 1024,
+        "1.5K": 1536,
         "2K": 2048,
         "4K": 4096,
     }
