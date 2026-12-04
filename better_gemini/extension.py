@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any
@@ -28,6 +29,8 @@ from .grok_core import (
     SUPPORTED_ASPECT_RATIOS as GROK_ASPECT_RATIOS,
     SUPPORTED_IMAGE_RESOLUTIONS as GROK_IMAGE_RESOLUTIONS,
     BetterGrokConfigError,
+    BetterGrokRequest,
+    GrokContentModerationError,
     build_request as build_grok_request,
 )
 from .grok_oauth import resolve_grok_credential
@@ -283,6 +286,173 @@ async def _get_or_generate_output(
     text, images = await generate_fn()
     store_cached_output(cache_key, text=text, images=images)
     return text, images
+
+
+GROK_TOAST_EVENT = "better_gemini.toast"
+
+
+def _expand_list_inputs(inputs: dict[str, Any]) -> list[dict[str, Any]]:
+    """Split list-valued node inputs into per-item kwargs, as ComfyUI does for list inputs.
+
+    Shorter lists repeat their last value; empty lists are treated as absent inputs.
+    """
+    lists = {key: value if isinstance(value, list) else [value] for key, value in inputs.items()}
+    lists = {key: value for key, value in lists.items() if value}
+    count = max((len(value) for value in lists.values()), default=1)
+    return [{key: value[min(index, len(value) - 1)] for key, value in lists.items()} for index in range(count)]
+
+
+def _send_grok_toast(*, severity: str, summary: str, detail: str) -> None:
+    """Ask the ComfyUI frontend (web/better_gemini_toast.js) to show a toast."""
+    try:
+        from server import PromptServer  # type: ignore
+    except Exception as e:  # pragma: no cover - only available inside ComfyUI
+        logger.debug("Cannot send toast outside ComfyUI: %s", e)
+        return
+    try:
+        PromptServer.instance.send_sync(
+            GROK_TOAST_EVENT,
+            {"severity": severity, "summary": summary, "detail": detail},
+        )
+    except Exception as e:
+        logger.warning("Failed to send Better Grok toast to the frontend: %s", e)
+
+
+def _grok_moderation_fallback(request: BetterGrokRequest, prompt_images: Any) -> tuple[Any, str]:
+    """Stand-in output for one list item whose Grok result was rejected by moderation.
+
+    Edits pass the input image through unchanged; generations (and URL-only edits,
+    which have no input tensor) get black images so downstream nodes still run.
+    """
+    import torch
+
+    if "IMAGE" not in request.response_modalities:
+        return (
+            torch.zeros((1, 1, 1, 3), dtype=torch.float32),
+            "Grok output was rejected by xAI content moderation.",
+        )
+    if request.input_image_count and isinstance(prompt_images, torch.Tensor):
+        images = prompt_images.detach()
+        if images.ndim == 3:
+            images = images.unsqueeze(0)
+        return (
+            images,
+            "Grok edit was rejected by xAI content moderation; passed the input image through unchanged.",
+        )
+    width, height = _placeholder_dimensions(
+        requested_aspect_ratio=request.aspect_ratio,
+        requested_resolution=request.resolution,
+        requested_width=None,
+        requested_height=None,
+    )
+    return (
+        torch.zeros((request.n, height, width, 3), dtype=torch.float32),
+        "Grok image was rejected by xAI content moderation; output black image(s) instead.",
+    )
+
+
+async def _run_grok_item(
+    *,
+    allow_moderation_fallback: bool,
+    prompt: str,
+    model: str,
+    api_key: str = "",
+    auth_mode: str = "auto",
+    response_modalities: str = "IMAGE",
+    reasoning_effort: str = "none",
+    prompt_images: Any = None,
+    aspect_ratio: str = "auto",
+    resolution: str = "auto",
+    n: int = 1,
+    cache_outputs: bool = False,
+    image_urls: str = "",
+    deferred: bool = True,
+    image_transport: str = "files_api",
+) -> tuple[Any, str, bool]:
+    """Run one Better Grok request. Returns ``(image_tensor, text, succeeded)``."""
+    try:
+        prompt_image_bytes = _comfy_image_to_png_bytes(prompt_images)
+        request = build_grok_request(
+            model=model,
+            prompt=prompt,
+            response_modalities=response_modalities,
+            reasoning_effort=reasoning_effort,
+            input_images=prompt_image_bytes,
+            input_image_urls=image_urls,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            n=n,
+        )
+    except BetterGrokConfigError as e:
+        raise ValueError(str(e)) from e
+
+    resolved_credential = await resolve_grok_credential(
+        api_key=api_key,
+        auth_mode=auth_mode,
+    )
+
+    try:
+        text, images = await _get_or_generate_output(
+            cache_outputs=cache_outputs,
+            provider="grok",
+            request=request,
+            extra_cache_data=None,
+            generate_fn=lambda: generate_grok_content(
+                api_key=resolved_credential,
+                request=request,
+                deferred=deferred,
+                image_transport=image_transport,
+                credential_scope=_grok_credential_scope(resolved_credential, api_key=api_key),
+            ),
+        )
+    except GrokContentModerationError as e:
+        if not allow_moderation_fallback:
+            raise
+        logger.warning("Grok list item rejected by content moderation; emitting fallback output: %s", e)
+        image_tensor, text = _grok_moderation_fallback(request, prompt_images)
+        return image_tensor, text, False
+
+    image_tensor = _bytes_list_to_comfy_image(
+        images,
+        requested_aspect_ratio=request.aspect_ratio,
+        requested_resolution=request.resolution,
+        provider_label="Grok",
+        empty_placeholder="IMAGE" not in request.response_modalities,
+    )
+    return image_tensor, text, True
+
+
+async def _run_grok_list(inputs: dict[str, Any]) -> tuple[list[Any], list[str], list[bool]]:
+    """Run every list item concurrently.
+
+    Moderation rejections only degrade gracefully when more than one item is
+    processed; any other error (or a lone moderated item) fails the node.
+    """
+    items = _expand_list_inputs(inputs)
+    allow_fallback = len(items) > 1
+    results = await asyncio.gather(
+        *(_run_grok_item(allow_moderation_fallback=allow_fallback, **item) for item in items),
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+    images = [result[0] for result in results]
+    texts = [result[1] for result in results]
+    statuses = [result[2] for result in results]
+    moderated = statuses.count(False)
+    if moderated:
+        _send_grok_toast(
+            severity="warn",
+            summary="Better Grok: content moderation",
+            detail=(
+                f"{moderated} of {len(items)} Grok request(s) were rejected by xAI content moderation. "
+                "Edits passed their input image through and generations output black images; "
+                "the node's status output is False for those items."
+            ),
+        )
+    return images, texts, statuses
 
 
 try:
@@ -544,6 +714,9 @@ if IO is not None:
                     "/images/edits API; deferred mode and Files API caching keep large parallel batches cheap."
                 ),
                 not_idempotent=True,
+                # Receive whole lists so a batch can run concurrently and survive
+                # individual content-moderation rejections.
+                is_input_list=True,
                 inputs=[
                     IO.String.Input(
                         "prompt",
@@ -657,71 +830,23 @@ if IO is not None:
                     ),
                 ],
                 outputs=[
-                    IO.Image.Output(),
-                    IO.String.Output(),
+                    IO.Image.Output(is_output_list=True),
+                    IO.String.Output(is_output_list=True),
+                    IO.Boolean.Output(
+                        display_name="status",
+                        is_output_list=True,
+                        tooltip=(
+                            "True when the Grok request succeeded. False for list items rejected by xAI content "
+                            "moderation (only when more than one item runs; a lone item raises an error instead)."
+                        ),
+                    ),
                 ],
             )
 
         @classmethod
-        async def execute(
-            cls,
-            prompt: str,
-            model: str,
-            api_key: str = "",
-            auth_mode: str = "auto",
-            response_modalities: str = "IMAGE",
-            reasoning_effort: str = "none",
-            prompt_images: Any = None,
-            aspect_ratio: str = "auto",
-            resolution: str = "auto",
-            n: int = 1,
-            cache_outputs: bool = False,
-            image_urls: str = "",
-            deferred: bool = True,
-            image_transport: str = "files_api",
-        ) -> Any:
-            try:
-                prompt_image_bytes = _comfy_image_to_png_bytes(prompt_images)
-                request = build_grok_request(
-                    model=model,
-                    prompt=prompt,
-                    response_modalities=response_modalities,
-                    reasoning_effort=reasoning_effort,
-                    input_images=prompt_image_bytes,
-                    input_image_urls=image_urls,
-                    aspect_ratio=aspect_ratio,
-                    resolution=resolution,
-                    n=n,
-                )
-            except BetterGrokConfigError as e:
-                raise ValueError(str(e)) from e
-
-            resolved_credential = await resolve_grok_credential(
-                api_key=api_key,
-                auth_mode=auth_mode,
-            )
-
-            text, images = await _get_or_generate_output(
-                cache_outputs=cache_outputs,
-                provider="grok",
-                request=request,
-                extra_cache_data=None,
-                generate_fn=lambda: generate_grok_content(
-                    api_key=resolved_credential,
-                    request=request,
-                    deferred=deferred,
-                    image_transport=image_transport,
-                    credential_scope=_grok_credential_scope(resolved_credential, api_key=api_key),
-                ),
-            )
-            image_tensor = _bytes_list_to_comfy_image(
-                images,
-                requested_aspect_ratio=request.aspect_ratio,
-                requested_resolution=request.resolution,
-                provider_label="Grok",
-                empty_placeholder="IMAGE" not in request.response_modalities,
-            )
-            return IO.NodeOutput(image_tensor, text)
+        async def execute(cls, **inputs: Any) -> Any:
+            images, texts, statuses = await _run_grok_list(inputs)
+            return IO.NodeOutput(images, texts, statuses)
 
 
     class BetterOpenRouter(IO.ComfyNode):

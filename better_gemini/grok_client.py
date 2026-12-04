@@ -15,7 +15,13 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .grok_core import BetterGrokError, BetterGrokRequest, GrokHTTPError
+from .grok_core import (
+    BetterGrokError,
+    BetterGrokRequest,
+    GrokContentModerationError,
+    GrokHTTPError,
+    is_content_moderation_message,
+)
 from .grok_files import configured_file_ttl_seconds, grok_file_cache
 from .grok_rate_limit import GrokRateLimitError, GrokRequestCancelled, grok_rate_limit_coordinator
 
@@ -39,7 +45,19 @@ DEFAULT_TEXT_MODELS = [
     "grok-4.20-0309-non-reasoning",
     "grok-4.20-multi-agent-0309",
 ]
-DEFAULT_MODELS = list(dict.fromkeys([*DEFAULT_IMAGE_MODELS, *DEFAULT_TEXT_MODELS]))
+# Names offered by earlier releases. They stay in the dropdown (after the current
+# models) so saved workflows still validate when the live model list is unavailable,
+# e.g. with an OAuth-only login. xAI decides whether they still resolve.
+LEGACY_MODELS = [
+    "grok-imagine-image-pro",
+    "grok-imagine-image-quality",
+    "grok-latest",
+    "grok-4",
+    "grok-4-fast-non-reasoning",
+    "grok-3-mini",
+    "grok-code-fast-1",
+]
+DEFAULT_MODELS = list(dict.fromkeys([*DEFAULT_IMAGE_MODELS, *DEFAULT_TEXT_MODELS, *LEGACY_MODELS]))
 _MODEL_LIST_CACHE: dict[str, tuple[float, list[str]]] = {}
 _MODEL_LIST_CACHE_TTL_S = 10 * 60
 
@@ -204,6 +222,12 @@ def _request_json_once(
                 f"{path}: Cloudflare blocked the default client signature. "
                 "The node now sends an explicit application User-Agent; restart ComfyUI and retry. "
                 f"Original response: {message}"
+            ) from e
+
+        if 400 <= e.code < 500 and is_content_moderation_message(message):
+            raise GrokContentModerationError(
+                f"xAI API request failed ({e.code}) for {path}: {message}",
+                status_code=e.code,
             ) from e
 
         raise GrokHTTPError(
@@ -983,7 +1007,10 @@ async def _await_deferred_result(
                 detail = f"{error.get('code', 'error')}: {error.get('message', '')}".strip()
             else:
                 detail = str(error or "unknown error")
-            raise BetterGrokError(f"Deferred xAI image request {request_id} failed ({detail}).")
+            message = f"Deferred xAI image request {request_id} failed ({detail})."
+            if is_content_moderation_message(detail):
+                raise GrokContentModerationError(message, status_code=400)
+            raise BetterGrokError(message)
         if status != "pending":
             logger.warning("Unexpected deferred xAI status %r for %s; continuing to poll.", status, request_id)
         if loop.time() >= deadline:

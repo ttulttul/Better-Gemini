@@ -19,6 +19,21 @@ class GrokHTTPError(BetterGrokError):
         self.status_code = status_code
 
 
+class GrokContentModerationError(GrokHTTPError):
+    """xAI refused to return an image because it was rejected by content moderation."""
+
+
+_MODERATION_MARKERS: tuple[str, ...] = ("content moderation", "moderation", "content policy")
+
+
+def is_content_moderation_message(message: str | None) -> bool:
+    """Whether an xAI error message describes a content-moderation rejection."""
+    if not message:
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _MODERATION_MARKERS)
+
+
 class BetterGrokConfigError(ValueError):
     pass
 

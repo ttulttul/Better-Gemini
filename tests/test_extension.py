@@ -114,8 +114,14 @@ class ExtensionTests(unittest.TestCase):
                 "grok-4.20-0309-reasoning",
                 "grok-4.20-0309-non-reasoning",
                 "grok-4.20-multi-agent-0309",
-                "grok-imagine-image-ultra",
+                "grok-imagine-image-pro",
+                "grok-imagine-image-quality",
+                "grok-latest",
                 "grok-4",
+                "grok-4-fast-non-reasoning",
+                "grok-3-mini",
+                "grok-code-fast-1",
+                "grok-imagine-image-ultra",
                 "grok-5-experimental",
             ]
         )

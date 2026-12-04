@@ -33,8 +33,19 @@ This repo provides three nodes:
 ### Better Grok
 
 - Inputs: prompt, model, authentication mode (`auto`, `oauth`, `api_key`), `response_modalities` (`IMAGE`, `IMAGE+TEXT`, `TEXT`), reasoning effort (`none`, `low`, `medium`, `high`), optional prompt images, aspect ratio, resolution (`1k`, `1.5k`, `2k`), `n`, optional output caching, `deferred`, `image_transport` (`files_api`, `inline`), optional `image_urls` (one per line)
-- Outputs: `IMAGE`, `STRING`
+- Outputs: `IMAGE`, `STRING`, `status` (`BOOLEAN`), all as lists with one entry per input list item
 - Use it when you want Grok image generation, image editing, or a text-only Grok call from the same node
+
+#### Batches and content moderation
+
+Better Grok receives list inputs (for example, prompts from a template list) as a whole and runs all items concurrently. When more than one item is processed and xAI rejects one with a content-moderation error, the batch keeps going:
+
+- A rejected **edit** outputs its input image unchanged.
+- A rejected **generation** (or a URL-only edit) outputs black image(s) at the requested size and count, so downstream nodes still get a valid `IMAGE`.
+- The `status` output is `False` for rejected items and `True` for the rest. Use it to drive switches downstream.
+- The ComfyUI frontend shows a warning toast with how many items were rejected.
+
+A single moderated request, or any other kind of error, still fails the node as before.
 
 #### Native image editing
 
