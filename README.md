@@ -40,7 +40,7 @@ This repo provides three nodes:
 
 Attaching `prompt_images` and/or `image_urls` switches `IMAGE` mode to xAI's native `POST /v1/images/edits`. One input is sent as `image`; several are sent as `images` for multi-reference edits. Refer to them in the prompt as `<IMAGE_0>`, `<IMAGE_1>`, and so on: prompt images come first, then URLs. Up to 5 inputs in total.
 
-#### Deferred requests (default on)
+#### Deferred requests (default on; does not appear to work with OAuth logins)
 
 With `deferred` enabled, the node submits the image request with `"deferred": true`, gets a `request_id` back immediately, and polls `GET /v1/images/{request_id}` (1s, backing off to 5s) with `asyncio.sleep` between polls. No worker thread or per-model in-flight slot is held while xAI renders, so a large batch of queued Grok nodes runs in parallel instead of being throttled by long-lived connections. Deferred results come back as URLs, which the node downloads. Set `BETTER_GROK_DEFERRED_TIMEOUT_SECONDS` (default `900`) to change how long it waits.
 

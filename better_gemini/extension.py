@@ -627,7 +627,10 @@ if IO is not None:
                         optional=True,
                         tooltip=(
                             "IMAGE modes: submit with xAI deferred mode and poll for the result instead of holding "
-                            "a connection open. Lets large batches run in parallel without tying up threads."
+                            "a connection open. Lets large batches run in parallel without tying up threads. "
+                            "Does not appear to work with xAI OAuth logins: xAI accepts the job but never returns "
+                            "the result, so the node falls back to a synchronous request (the first image may be "
+                            "billed twice). Turn this off when using OAuth."
                         ),
                     ),
                     IO.Combo.Input(
